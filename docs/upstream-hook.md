@@ -21,7 +21,7 @@ Sample hook files are not included: they would need a migration to reach existin
 Run Plugin Guard's `install.sh` again. When `omarchy-hook-gate` exists it links `hooks/plugin-pre-install` and `hooks/plugin-pre-update` into `~/.config/omarchy/hooks/`, and the bash function steps aside, because the real command is then guarded. The hooks call `plugin-guard gate`:
 
 - **In a terminal** it shows the report, refuses anything rated dangerous, and asks before allowing anything rated caution.
-- **Without a terminal** (the Plugin Manager, background auto-updates) it refuses anything rated dangerous and caps the model review at `gateTimeoutSeconds` (default 100) to fit the caller's own timeout. If the model doesn't finish in time, the static checks decide and the sweep completes the review after the install.
+- **Without a terminal** (the Plugin Manager, background auto-updates) it refuses anything rated dangerous and caps the model review at `gateTimeoutSeconds` (default 100) to fit the caller's own timeout. If the model doesn't finish in time, the static checks decide, and the background sweep (if **Auto-scan** is enabled) or a manual `plugin-guard check` completes the review after the install.
 - **If Plugin Guard is missing**, the hooks allow the operation with a warning rather than blocking every install.
 
 ## Pull request text

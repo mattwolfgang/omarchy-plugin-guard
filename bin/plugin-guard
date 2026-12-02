@@ -73,7 +73,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.0.14"
+VERSION = "1.0.15"
 
 HOME = Path.home()
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "plugin-guard"
@@ -149,9 +149,9 @@ SKIP_EXTENSIONS = {
 LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "uv.lock", "go.sum"}
 
 FRONTIER = {
-  "claude": "Claude (claude CLI)",
-  "codex": "Codex (codex CLI)",
-  "grok": "Grok (grok CLI)",
+  "claude": "Claude (claude CLI, cloud)",
+  "codex": "Codex (codex CLI, cloud)",
+  "grok": "Grok (grok CLI, cloud)",
 }
 
 
@@ -946,13 +946,25 @@ def all_models(config):
 
 
 def resolve_model(config, requested):
-  """A model id is local:<name>, a CLI name, or <cli>:<model> for a CLI model override."""
+  """A model id is local:<name>, a CLI name, or <cli>:<model> for a CLI model override.
+
+  When no model is requested or configured, only a local model is chosen
+  automatically. Cloud CLIs (claude, codex, grok) require explicit selection so
+  local plugin source is never sent to a third-party provider without consent.
+  """
   model_id = requested or config.get("model") or ""
-  available = all_models(config)
+  local = local_models(config)
+  frontier = frontier_models()
+  available = local + frontier
   if not model_id:
-    if not available:
-      raise GuardError("no review model is available: start a local model server or install the claude, codex, or grok CLI")
-    return available[0]
+    if local:
+      return local[0]
+    if frontier:
+      raise GuardError(
+        "no review model is selected: start a local model server, or select a cloud CLI "
+        "explicitly (e.g. plugin-guard set-model claude — also codex or grok; sends plugin source to that provider)"
+      )
+    raise GuardError("no review model is available: start a local model server or install and select the claude, codex, or grok CLI")
   for m in available:
     if m["id"] == model_id:
       return m
@@ -2896,6 +2908,8 @@ def record_installed(plugin_id, report, identity=None):
                       "model": (report.get("model") or {}).get("label", "")}
   if report.get("ownPlugin"):
     index[plugin_id].update(skip="own", ownPlugin=report["ownPlugin"])
+  elif report.get("modelVerdict") is None and not not_scanned(report):
+    index[plugin_id]["modelPending"] = True
   write_json(INDEX_FILE, index)
   seen = read_json(SEEN_FILE, None)
   if isinstance(seen, dict):
@@ -3288,22 +3302,23 @@ def sweep(config, out):
     write_json(SEEN_FILE, current)
     return {"ok": True, "baseline": True, "checked": []}
 
+  model = None
+  try:
+    model = resolve_model(config, None)
+  except GuardError as e:
+    out.progress("review", f"No review model: {e}")
+
   index = read_json(INDEX_FILE, {})
   changed = [p for p in plugins
              if (not matches(seen.get(p["id"]), current[p["id"]]) and not matches(index.get(p["id"]), current[p["id"]]))
-             or stale_own(index.get(p["id"]), config)]
+             or stale_own(index.get(p["id"]), config)
+             or (model is not None and bool((index.get(p["id"]) or {}).get("modelPending")))]
   # Forget plugins that were removed; mark ones Plugin Guard already scanned.
   seen = {pid: ident for pid, ident in seen.items() if pid in current}
   for p in plugins:
     if p not in changed:
       seen[p["id"]] = current[p["id"]]
   write_json(SEEN_FILE, seen)
-
-  model = None
-  try:
-    model = resolve_model(config, None)
-  except GuardError as e:
-    out.progress("review", f"No review model: {e}")
 
   results = []
   for p in changed:
@@ -3493,8 +3508,9 @@ def confirm_report(report, question):
 # --------------------------------------------------------------------- commands
 
 def cmd_models(args, config):
-  models = all_models(config)
-  current = config.get("model") or (models[0]["id"] if models else "")
+  local = local_models(config)
+  models = local + frontier_models()
+  current = config.get("model") or (local[0]["id"] if local else "")
   if args.json:
     print(json.dumps({"current": current, "models": [
       {k: m[k] for k in ("id", "label", "kind") if k in m} | {"status": m.get("status", "")} for m in models]}))
@@ -3505,6 +3521,8 @@ def cmd_models(args, config):
     print(f"{mark} {term_safe(m['id']):32} {term_safe(m['label'])}{term_safe(extra)}")
   if not models:
     print("No models found. Start a local model server or install the claude, codex, or grok CLI.", file=sys.stderr)
+  elif not current:
+    print("No model selected. Cloud CLIs are never chosen automatically; pick one with: plugin-guard set-model <id>", file=sys.stderr)
   return 0
 
 

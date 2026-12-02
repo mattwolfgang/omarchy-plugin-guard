@@ -449,6 +449,85 @@ finally:
   pg.PLUGINS_DIR, pg.STATE_DIR, pg.REPORTS_DIR, pg.INDEX_FILE, pg.SEEN_FILE, pg.SETUP_FILE, pg.PENDING_FILE = saved_dirs
   pg.inventory, pg.third_party_plugins, pg.resolve_model, pg.model_review = orig_inv, orig_tpp, orig_resolve, orig_review
 
+# 9. Cloud CLIs are never auto-selected without explicit consent
+orig_local, orig_frontier = pg.local_models, pg.frontier_models
+fake_cloud = [{"id": "claude", "label": "Claude (claude CLI, cloud)", "kind": "claude", "model": ""}]
+fake_local = [{"id": "local:qwen", "label": "qwen (local)", "kind": "local", "model": "qwen", "endpoint": "http://127.0.0.1:8080"}]
+try:
+  pg.local_models = lambda c: []
+  pg.frontier_models = lambda: list(fake_cloud)
+  try:
+    pg.resolve_model({"model": ""}, None)
+    ok("resolve_model refuses to auto-select a cloud CLI", False, "unexpectedly returned a model")
+  except pg.GuardError as e:
+    ok("resolve_model refuses to auto-select a cloud CLI", "explicitly" in str(e), str(e))
+  ok("resolve_model allows explicitly requested cloud CLI",
+     pg.resolve_model({"model": ""}, "claude")["id"] == "claude")
+  ok("resolve_model allows explicitly configured cloud CLI",
+     pg.resolve_model({"model": "claude"}, None)["id"] == "claude")
+  import io as _io, contextlib as _ctx, types as _types
+  buf = _io.StringIO()
+  with _ctx.redirect_stdout(buf):
+    pg.cmd_models(_types.SimpleNamespace(json=True), {"model": ""})
+  models_out = json.loads(buf.getvalue())
+  ok("models --json reports empty current when only cloud CLIs exist and none selected",
+     models_out["current"] == "" and any(m["id"] == "claude" for m in models_out["models"]), models_out)
+  pg.local_models = lambda c: list(fake_local)
+  ok("resolve_model still auto-selects a local model when available",
+     pg.resolve_model({"model": ""}, None)["id"] == "local:qwen")
+finally:
+  pg.local_models, pg.frontier_models = orig_local, orig_frontier
+
+# 10. autoScan is off by default in manifest.json
+manifest_data = json.loads((Path(sys.argv[1]).resolve().parent.parent / "manifest.json").read_text())
+auto_schema = next(s for s in manifest_data["barWidget"]["schema"] if s["key"] == "autoScan")
+ok("manifest.json defaults autoScan to false",
+   manifest_data["barWidget"]["defaults"]["autoScan"] is False and auto_schema["defaultValue"] is False,
+   manifest_data["barWidget"])
+
+# 11. Static-only sweep marks modelPending and retries once a model is available
+sw2 = work / "sweep-pending"
+(sw2 / "plugins" / "test.pend").mkdir(parents=True)
+(sw2 / "plugins" / "test.pend" / "manifest.json").write_text(json.dumps({"id": "test.pend", "name": "Pend"}))
+(sw2 / "plugins" / "test.pend" / "BarWidget.qml").write_text("import QtQuick\nItem {}\n")
+saved_dirs2 = pg.PLUGINS_DIR, pg.STATE_DIR, pg.REPORTS_DIR, pg.INDEX_FILE, pg.SEEN_FILE, pg.SETUP_FILE, pg.PENDING_FILE
+pg.PLUGINS_DIR = sw2 / "plugins"
+pg.STATE_DIR = sw2 / "state"
+pg.REPORTS_DIR = sw2 / "state" / "reports"
+pg.INDEX_FILE = sw2 / "state" / "installed.json"
+pg.SEEN_FILE = sw2 / "state" / "seen.json"
+pg.SETUP_FILE = sw2 / "state" / "setup.json"
+pg.PENDING_FILE = sw2 / "state" / "pending.json"
+pg.write_json(pg.SETUP_FILE, {"ran": pg.now_iso()})
+pg.write_json(pg.SEEN_FILE, {})
+orig_tpp2, orig_resolve2, orig_review2 = pg.third_party_plugins, pg.resolve_model, pg.model_review
+pg.third_party_plugins = lambda: [{"id": "test.pend", "name": "Pend", "enabled": True}]
+pg.resolve_model = lambda c, req: (_ for _ in ()).throw(pg.GuardError("no model"))
+review_calls = [0]
+def _fake_review(*a, **k):
+  review_calls[0] += 1
+  return ({"verdict": "safe", "summary": "ok", "purposeMatch": "ok", "findings": [], "networkDestinations": []}, 1)
+pg.model_review = _fake_review
+try:
+  cfg2 = pg.load_config()
+  cfg2["scanAll"] = True
+  r1 = pg.sweep(cfg2, pg.Out())
+  idx1 = pg.read_json(pg.INDEX_FILE, {})
+  r2 = pg.sweep(cfg2, pg.Out())
+  pg.resolve_model = lambda c, req: {"id": "local:fake", "label": "fake", "kind": "local", "model": "fake", "endpoint": "http://127.0.0.1:9"}
+  r3 = pg.sweep(cfg2, pg.Out())
+  idx3 = pg.read_json(pg.INDEX_FILE, {})
+  r4 = pg.sweep(cfg2, pg.Out())
+  ok("static-only sweep sets modelPending, skips while no model, and completes once a model is available",
+     len(r1["checked"]) == 1 and idx1["test.pend"].get("modelPending") is True
+     and len(r2["checked"]) == 0
+     and len(r3["checked"]) == 1 and not idx3["test.pend"].get("modelPending") and review_calls[0] == 1
+     and len(r4["checked"]) == 0,
+     (r1, idx1, r2, r3, idx3, r4, review_calls[0]))
+finally:
+  pg.PLUGINS_DIR, pg.STATE_DIR, pg.REPORTS_DIR, pg.INDEX_FILE, pg.SEEN_FILE, pg.SETUP_FILE, pg.PENDING_FILE = saved_dirs2
+  pg.third_party_plugins, pg.resolve_model, pg.model_review = orig_tpp2, orig_resolve2, orig_review2
+
 sys.exit(bad)
 EOF
 then

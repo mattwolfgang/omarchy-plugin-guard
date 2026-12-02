@@ -2,6 +2,7 @@
   "title": "Plugin Guard",
   "model": "Review model",
   "model.none": "No models found",
+  "model.pick": "Pick a review model",
   "check.heading": "Check a plugin before installing",
   "check.placeholder": "https://github.com/owner/plugin",
   "check.scan": "Scan",

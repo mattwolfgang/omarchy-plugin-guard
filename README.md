@@ -73,7 +73,7 @@ A skip is checked again after six hours, when you turn **Skip my own plugins** o
 Omarchy has no supported way to put a check in front of `omarchy plugin add` and `omarchy plugin update`, so Plugin Guard covers them in two ways:
 
 - **Typed commands are checked before installing.** With your consent, `install.sh` adds one line to `~/.bashrc` that sources `shell/omarchy-plugin-guard.bash`. In a terminal, `omarchy plugin add|install <url>` and `omarchy plugin update [id]` then run through `plugin-guard`, which scans first. It asks before installing a plugin, and before applying an update rated caution or dangerous. An update rated safe is applied without asking, with a one-line note pointing to its report; set `"confirmSafeUpdates": true` to be asked about those too. Updating every plugin at once (no id) first warns that each update found gets its own model review, which can use a lot of tokens on a frontier model, and asks whether to continue. `--yes` still refuses a plugin or update rated dangerous; add `--force` to override. Every other `omarchy` command runs unchanged. Bypass it for one command with `PLUGIN_GUARD_BYPASS=1 omarchy plugin add …`.
-- **Everything else is checked right after.** The Plugin Manager, its background auto-updates, and scripts call `omarchy` directly, so they skip the terminal function. For those, the widget runs `plugin-guard sweep` (unless Auto-scan is off) whenever the shell reloads its plugins (which any install or update causes) and every ten minutes. The sweep finds plugins that are new or changed since Plugin Guard last saw them and runs the static checks, which take about a second. A plugin they rate dangerous is disabled at once. The model review follows, disables the plugin if it rates it dangerous, and you get a notification with the result. The first sweep only records what is already installed. Scan those plugins from the widget.
+- **Everything else is checked right after (opt-in).** The Plugin Manager, its background auto-updates, and scripts call `omarchy` directly, so they skip the terminal function. Turn on **Auto-scan** in the widget's settings to have the widget run `plugin-guard sweep` whenever the shell reloads its plugins (which any install or update causes) and every ten minutes. The sweep finds plugins that are new or changed since Plugin Guard last saw them and runs the static checks, which take about a second. A plugin they rate dangerous is disabled at once. The model review follows (if a local model is running or you explicitly selected a cloud CLI), disables the plugin if it rates it dangerous, and you get a notification with the result. The first sweep only records what is already installed. Scan those plugins from the widget.
 
 A pre-install hook in Omarchy itself would cover every path before anything is installed. `docs/upstream-hook.md` describes the change.
 
@@ -82,7 +82,7 @@ A pre-install hook in Omarchy itself would cover every path before anything is i
 `plugin-guard models` lists what is available:
 
 - **Local models** from any OpenAI-compatible server in `localEndpoints` (default: llama-server at `http://127.0.0.1:8080`). Every model the server lists can be picked. The router loads it on first use. The server can be on another computer, such as a desktop with a GPU that your laptop uses. See [Local model servers](#local-model-servers).
-- **Frontier models** through the `claude`, `codex`, and `grok` CLIs, using the subscriptions you are already signed in to. See [How the agent CLIs are isolated](#how-the-agent-clis-are-isolated).
+- **Frontier models** through the `claude`, `codex`, and `grok` CLIs, using the subscriptions you are already signed in to. See [How the agent CLIs are isolated](#how-the-agent-clis-are-isolated). Because a frontier review sends plugin source code to that provider, Plugin Guard never selects a cloud CLI automatically: pick one in the widget's model picker, run `plugin-guard set-model claude` (or `codex` or `grok`), or pass `--model <cli>` to opt in.
 
   Append a model name to pick a specific model, such as `claude:opus`. Each CLI takes the names its own `--model` flag accepts.
 
@@ -200,7 +200,7 @@ From the Omarchy Plugin Marketplace, or:
 omarchy plugin add https://github.com/mattwolfgang/omarchy-plugin-guard --enable
 ```
 
-That gives you the bar widget and the background sweep. For full functionality, run the installed copy's `install.sh` once. Until it has run, the widget's panel shows a **Run setup** button that opens it in a terminal, and the first background sweep sends a notification about it. **Dismiss** hides the reminder. Or run it yourself:
+That gives you the bar widget (turn on **Auto-scan** in its settings if you also want background sweeps). For full functionality, run the installed copy's `install.sh` once. Until it has run, the widget's panel shows a **Run setup** button that opens it in a terminal, and the first background sweep sends a notification about it. **Dismiss** hides the reminder. Or run it yourself:
 
 ```bash
 ~/.config/omarchy/plugins/io.github.mattwolfgang.plugin-guard/install.sh
@@ -219,7 +219,7 @@ From a checkout, `./install.sh` does the same and also copies the plugin into `~
 
 ### Settings
 
-The widget has one setting, **Auto-scan**, which is on by default. It runs the background sweep described under "What it covers", which reviews new and changed plugins with the selected model and disables any rated dangerous. Turn it off in the widget's settings to scan only when you ask.
+The widget has one setting, **Auto-scan**, which is off by default. Turn it on in the widget's settings to run the background sweep described under "What it covers", which reviews new and changed plugins with the selected model and disables any rated dangerous. Leave it off to scan only when you ask (or through the terminal wrapper and pre-install hooks).
 
 Requirements: Python 3, git, and at least one review model: a local OpenAI-compatible server, or the claude, codex, or grok CLI signed in.
 
@@ -279,7 +279,7 @@ Plugin Guard runs inside your shell session, so nothing it reads may hang it or 
 
 This is a screening tool, not a guarantee.
 
-- **Some installs are only checked afterwards.** Installs and updates from the Plugin Manager, its auto-updates, and scripts are checked by the sweep just after they land. A plugin it rates dangerous is disabled, but its code was on disk, and briefly loaded if it was already enabled. The terminal function covers only bash. Other shells call the real `omarchy`.
+- **Some installs are only checked afterwards (or manually).** Installs and updates from the Plugin Manager, its auto-updates, and scripts bypass the terminal function. When **Auto-scan** is turned on in the widget's settings, the sweep checks them just after they land and disables any rated dangerous, though their code was already on disk (and briefly loaded if enabled). With Auto-scan off (the default), scan them from the widget or run `plugin-guard check <plugin-id>` / `plugin-guard sweep`. The terminal function covers only bash; other shells call the real `omarchy`.
 - **Prebuilt binaries cannot be read.** Binaries, archives, and files over 400 KB are flagged and listed as not reviewed, and keep the verdict at caution or above.
 - **Models make mistakes.** They can miss well-hidden behavior, and a plugin can try to persuade them it is safe. The defenses under [Prompt injection](#prompt-injection) reduce, but do not remove, that risk. Small local models miss more than frontier ones.
 - **Static patterns are approximate.** Expect some false positives; the report shows the matching line so you can judge.

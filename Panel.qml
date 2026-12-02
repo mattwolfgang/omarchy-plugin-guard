@@ -30,7 +30,7 @@ Panel {
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   readonly property string guardScript: String(Qt.resolvedUrl("bin/plugin-guard")).replace(/^file:\/\//, "")
-  readonly property color fg: root.bar ? root.bar.foreground : Color.foreground
+  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(fg, 1.5)
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
 
@@ -73,6 +73,7 @@ Panel {
   }
   readonly property bool launching: launchedUnit !== "" && jobState.unit !== launchedUnit && now - launchedAt < 15000
   readonly property bool busy: launching || alive(jobState)
+  readonly property bool canScan: !busy && !setModelProc.running && currentModel !== ""
   readonly property bool sweeping: alive(sweepState)
   readonly property string jobKind: launching ? "" : String(jobState.kind || "")
   readonly property string jobTarget: String(jobState.target || "")
@@ -120,7 +121,7 @@ Panel {
   function toggle() { root.opened ? root.close() : root.open() }
 
   function verdictColor(verdict) {
-    return verdict === "dangerous" ? Color.urgent : (verdict === "caution" ? Color.accent : root.fg)
+    return verdict === "dangerous" ? Commons.Color.urgent : (verdict === "caution" ? Commons.Color.accent : root.fg)
   }
 
   function verdictGlyph(verdict) {
@@ -128,8 +129,8 @@ Panel {
   }
 
   function severityColor(severity) {
-    if (severity === "critical" || severity === "high") return Color.urgent
-    if (severity === "medium") return Color.accent
+    if (severity === "critical" || severity === "high") return Commons.Color.urgent
+    if (severity === "medium") return Commons.Color.accent
     return root.dim
   }
 
@@ -165,8 +166,8 @@ Panel {
   // Check plugins installed or changed outside Plugin Guard. The fixed unit
   // name means a sweep that is already running is not started twice.
   // The background sweep can run model reviews and disable plugins, so it
-  // is a setting (on by default) rather than unconditional.
-  readonly property bool autoScan: String(setting("autoScan", true)) !== "false"
+  // is opt-in (off by default).
+  readonly property bool autoScan: String(setting("autoScan", false)) === "true"
 
   function startSweep() {
     if (!autoScan) return
@@ -221,7 +222,7 @@ Panel {
 
   function scanUrl() {
     var url = urlField.text.trim()
-    if (url === "") return
+    if (!canScan || url === "") return
     runJob("scan", url, ["scan", "--", url])
   }
 
@@ -250,8 +251,8 @@ Panel {
     runJob("apply", report.plugin.name || report.plugin.id, args)
   }
 
-  function checkPlugin(p) { runJob("check", p.name || p.id, ["check", "--", p.id]) }
-  function checkUpdate(p) { runJob("update", p.name || p.id, ["update", "--check-only", "--", p.id]) }
+  function checkPlugin(p) { if (!setModelProc.running) runJob("check", p.name || p.id, ["check", "--", p.id]) }
+  function checkUpdate(p) { if (!setModelProc.running) runJob("update", p.name || p.id, ["update", "--check-only", "--", p.id]) }
   // install.sh asks questions, so it runs in a terminal. The launcher passes
   // its arguments through bash -c, hence the quoting.
   readonly property string installScript: String(Qt.resolvedUrl("install.sh")).replace(/^file:\/\//, "")
@@ -371,13 +372,13 @@ Panel {
   // was not running.
   Timer {
     interval: 3000
-    running: true
+    running: root.autoScan
     onTriggered: root.startSweep()
   }
 
   Timer {
     interval: 10 * 60 * 1000
-    running: true
+    running: root.autoScan
     repeat: true
     onTriggered: root.startSweep()
   }
@@ -561,7 +562,8 @@ Panel {
               enabled: !root.busy && root.models.length > 0
               value: root.currentModel
               options: root.models.length > 0
-                ? root.models.map(function(m) { return { value: m.id, label: m.label } })
+                ? (root.currentModel === "" ? [{ value: "", label: strings.t("model.pick") }] : [])
+                    .concat(root.models.map(function(m) { return { value: m.id, label: m.label } }))
                 : [{ value: "", label: strings.t("model.none") }]
               onChanged: function(value) { root.setModel(value) }
             }
@@ -608,7 +610,7 @@ Panel {
             width: parent.width
             visible: text !== ""
             text: root.jobError
-            color: Color.urgent
+            color: Commons.Color.urgent
           }
 
           Label {
@@ -738,7 +740,7 @@ Panel {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 text: strings.t("check.scan")
-                enabled: !root.busy && urlField.text.trim() !== "" && root.models.length > 0
+                enabled: root.canScan && urlField.text.trim() !== ""
                 onClicked: root.scanUrl()
               }
             }
@@ -747,7 +749,7 @@ Panel {
               width: parent.width
               visible: urlField.pasteError !== ""
               text: urlField.pasteError
-              color: Color.urgent
+              color: Commons.Color.urgent
               font.pixelSize: Style.font.bodySmall
             }
 
@@ -823,14 +825,14 @@ Panel {
 
                     ActionButton {
                       text: strings.t("installed.scan")
-                      enabled: !root.busy
+                      enabled: !root.busy && !setModelProc.running
                       onClicked: root.checkPlugin(pluginRow.modelData)
                     }
 
                     ActionButton {
                       text: strings.t("installed.update")
                       visible: pluginRow.modelData.git
-                      enabled: !root.busy
+                      enabled: !root.busy && !setModelProc.running
                       onClicked: root.checkUpdate(pluginRow.modelData)
                     }
                   }
@@ -942,7 +944,7 @@ Panel {
               width: parent.width
               visible: !!reportView.r.modelError
               text: strings.t("report.modelFailed").arg(reportView.r.modelError || "")
-              color: Color.urgent
+              color: Commons.Color.urgent
               font.pixelSize: Style.font.bodySmall
             }
 
@@ -1063,7 +1065,7 @@ Panel {
               width: parent.width
               visible: root.confirmDangerous
               text: strings.t("report.confirmAnyway")
-              color: Color.urgent
+              color: Commons.Color.urgent
               font.pixelSize: Style.font.bodySmall
             }
 
