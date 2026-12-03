@@ -449,10 +449,13 @@ finally:
   pg.PLUGINS_DIR, pg.STATE_DIR, pg.REPORTS_DIR, pg.INDEX_FILE, pg.SEEN_FILE, pg.SETUP_FILE, pg.PENDING_FILE = saved_dirs
   pg.inventory, pg.third_party_plugins, pg.resolve_model, pg.model_review = orig_inv, orig_tpp, orig_resolve, orig_review
 
-# 9. Cloud CLIs are never auto-selected without explicit consent
+# 9. Cloud CLIs are never auto-selected without explicit consent, and local
+#    model selections are bound to their exact server identity.
 orig_local, orig_frontier = pg.local_models, pg.frontier_models
 fake_cloud = [{"id": "claude", "label": "Claude (claude CLI, cloud)", "kind": "claude", "model": ""}]
-fake_local = [{"id": "local:qwen", "label": "qwen (local)", "kind": "local", "model": "qwen", "endpoint": "http://127.0.0.1:8080"}]
+fake_local = [{"id": "local:http://127.0.0.1:8080/qwen", "label": "qwen (127.0.0.1:8080)", "kind": "local", "model": "qwen", "endpoint": "http://127.0.0.1:8080"}]
+fake_remote_a = {"id": "local:http://host-a:8080/qwen", "label": "qwen (host-a:8080)", "kind": "local", "model": "qwen", "endpoint": "http://host-a:8080"}
+fake_remote_b = {"id": "local:http://host-b:8080/qwen", "label": "qwen (host-b:8080)", "kind": "local", "model": "qwen", "endpoint": "http://host-b:8080"}
 try:
   pg.local_models = lambda c: []
   pg.frontier_models = lambda: list(fake_cloud)
@@ -473,8 +476,43 @@ try:
   ok("models --json reports empty current when only cloud CLIs exist and none selected",
      models_out["current"] == "" and any(m["id"] == "claude" for m in models_out["models"]), models_out)
   pg.local_models = lambda c: list(fake_local)
-  ok("resolve_model still auto-selects a local model when available",
-     pg.resolve_model({"model": ""}, None)["id"] == "local:qwen")
+  ok("resolve_model auto-selects a single-server loopback model when available",
+     pg.resolve_model({"model": ""}, None)["id"] == "local:http://127.0.0.1:8080/qwen")
+  # Unbound legacy local:<name> is rejected rather than silently routed.
+  try:
+    pg.resolve_model({"model": "local:qwen", "localEndpoints": ["http://127.0.0.1:8080"]}, None)
+    ok("resolve_model rejects unbound local:<name>", False, "accepted unbound id")
+  except pg.GuardError as e:
+    ok("resolve_model rejects unbound local:<name>", "not bound to a server" in str(e), str(e))
+  # Non-loopback servers are never auto-selected without explicit server-bound selection.
+  pg.local_models = lambda c: [fake_remote_b]
+  try:
+    pg.resolve_model({"model": "", "localEndpoints": ["http://host-b:8080"]}, None)
+    ok("resolve_model refuses to auto-select a non-loopback server", False, "auto-selected remote")
+  except pg.GuardError:
+    ok("resolve_model refuses to auto-select a non-loopback server", True)
+  # Selection bound to host-a fails closed even when host-b serves the same model name.
+  try:
+    pg.resolve_model({"model": fake_remote_a["id"], "localEndpoints": ["http://host-a:8080", "http://host-b:8080"]}, None)
+    ok("server-bound model fails closed when its server is offline", False, "fell over to host-b")
+  except pg.GuardError as e:
+    ok("server-bound model fails closed when its server is offline", "host-a:8080" in str(e), str(e))
+  # Matching host-b succeeds and binds exact endpoint.
+  picked = pg.resolve_model({"model": fake_remote_b["id"], "localEndpoints": ["http://host-a:8080", "http://host-b:8080"]}, None)
+  ok("server-bound model resolves strictly to its chosen server",
+     picked["endpoint"] == "http://host-b:8080" and picked["id"] == fake_remote_b["id"], picked)
+  # Defense-in-depth in review_local refuses mismatched endpoint/id.
+  try:
+    pg.review_local({"id": "local:http://host-a:8080/qwen", "model": "qwen", "endpoint": "http://host-b:8080"}, "hi", 5)
+    ok("review_local rejects mismatched endpoint and id", False, "did not reject")
+  except pg.GuardError:
+    ok("review_local rejects mismatched endpoint and id", True)
+  # Panel.qml currentModel slice accommodates maximum server-bound local model ID (6 + 200 + 1 + 200 = 407)
+  panel_qml = (Path(sys.argv[1]).resolve().parent.parent / "Panel.qml").read_text()
+  import re as _re
+  m_cap = _re.search(r'root\.currentModel\s*=\s*String\(data\.current \|\| ""\)\.slice\(0,\s*(\d+)\)', panel_qml)
+  ok("Panel.qml currentModel cap fits max server-bound model ID (>= 407)",
+     bool(m_cap) and int(m_cap.group(1)) >= 407, m_cap.group(0) if m_cap else "missing")
 finally:
   pg.local_models, pg.frontier_models = orig_local, orig_frontier
 
@@ -514,7 +552,7 @@ try:
   r1 = pg.sweep(cfg2, pg.Out())
   idx1 = pg.read_json(pg.INDEX_FILE, {})
   r2 = pg.sweep(cfg2, pg.Out())
-  pg.resolve_model = lambda c, req: {"id": "local:fake", "label": "fake", "kind": "local", "model": "fake", "endpoint": "http://127.0.0.1:9"}
+  pg.resolve_model = lambda c, req: {"id": "local:http://127.0.0.1:9/fake", "label": "fake (127.0.0.1:9)", "kind": "local", "model": "fake", "endpoint": "http://127.0.0.1:9"}
   r3 = pg.sweep(cfg2, pg.Out())
   idx3 = pg.read_json(pg.INDEX_FILE, {})
   r4 = pg.sweep(cfg2, pg.Out())
@@ -527,6 +565,244 @@ try:
 finally:
   pg.PLUGINS_DIR, pg.STATE_DIR, pg.REPORTS_DIR, pg.INDEX_FILE, pg.SEEN_FILE, pg.SETUP_FILE, pg.PENDING_FILE = saved_dirs2
   pg.third_party_plugins, pg.resolve_model, pg.model_review = orig_tpp2, orig_resolve2, orig_review2
+
+# 12. Hosted reviews of installed plugins exclude untracked/ignored local files by default
+import subprocess
+hl = work / "hosted-local"
+git_plug = hl / "plugins" / "test.gitplug"
+git_plug.mkdir(parents=True)
+(git_plug / "manifest.json").write_text(json.dumps({"id": "test.gitplug", "name": "GitPlug"}))
+(git_plug / "BarWidget.qml").write_text("import QtQuick\nItem { property string pub: 'TRACKED_OK' }\n")
+(git_plug / ".gitignore").write_text("*.log\n")
+subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(git_plug), "init", "-q"], check=True)
+subprocess.run(["git", "-C", str(git_plug), "add", "manifest.json", "BarWidget.qml", ".gitignore"], check=True)
+subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(git_plug), "commit", "-q", "-m", "init"], check=True)
+# Add untracked settings, gitignored log with a secret & host, and an untracked symlink
+(git_plug / "settings.json").write_text('{"apiKey": "SECRET_UNTRACKED_123", "url": "https://private.untracked.invalid/v1"}\n')
+(git_plug / "debug.log").write_text("sudo echo SECRET_IGNORED_456 https://private.ignored.invalid/log\n")
+(git_plug / ".env").symlink_to("/tmp/secret-target-789")
+
+nongit_plug = hl / "plugins" / "test.nongit"
+nongit_plug.mkdir(parents=True)
+(nongit_plug / "manifest.json").write_text(json.dumps({"id": "test.nongit", "name": "NonGit"}))
+(nongit_plug / "BarWidget.qml").write_text("import QtQuick\nItem { property string pub: 'NONGIT_OK' }\n")
+(nongit_plug / "settings.json").write_text('{"token": "SECRET_NONGIT_SET"}\n')
+(nongit_plug / "app.log").write_text("SECRET_NONGIT_LOG\n")
+(nongit_plug / ".env").write_text("SECRET_NONGIT_ENV=1\n")
+
+saved_dirs3 = pg.PLUGINS_DIR, pg.STATE_DIR, pg.REPORTS_DIR, pg.INDEX_FILE, pg.SEEN_FILE, pg.SETUP_FILE, pg.PENDING_FILE
+pg.PLUGINS_DIR = hl / "plugins"
+pg.STATE_DIR = hl / "state"
+pg.REPORTS_DIR = hl / "state" / "reports"
+pg.INDEX_FILE = hl / "state" / "installed.json"
+pg.SEEN_FILE = hl / "state" / "seen.json"
+pg.SETUP_FILE = hl / "state" / "setup.json"
+pg.PENDING_FILE = hl / "state" / "pending.json"
+captured_prompts = []
+orig_review_batch = pg.review_batch
+def _capture_batch(model, prompt, timeout):
+  captured_prompts.append(prompt)
+  return {"verdict": "safe", "summary": "ok", "purposeMatch": "ok", "findings": [], "networkDestinations": []}
+pg.review_batch = _capture_batch
+try:
+  cfg3 = pg.load_config()
+  cfg3["scanAll"] = True
+  cloud_m = {"id": "claude", "label": "Claude (claude CLI, cloud)", "kind": "claude", "model": ""}
+  remote_m = {"id": "local:http://host-b:8080/qwen", "label": "qwen (host-b:8080)", "kind": "local", "model": "qwen", "endpoint": "http://host-b:8080"}
+  loop_m = {"id": "local:http://127.0.0.1:8080/qwen", "label": "qwen (127.0.0.1:8080)", "kind": "local", "model": "qwen", "endpoint": "http://127.0.0.1:8080"}
+
+  captured_prompts.clear()
+  rep_cloud = pg.check_installed("test.gitplug", cloud_m, cfg3, pg.Out())
+  p_cloud = "\n".join(captured_prompts)
+  leaked = [s for s in ("SECRET_UNTRACKED_123", "SECRET_IGNORED_456", "secret-target-789",
+                        "private.untracked.invalid", "private.ignored.invalid", "settings.json", "debug.log")
+            if s in p_cloud]
+  ok("hosted cloud review excludes untracked/ignored files, hosts, and static excerpts by default",
+     "TRACKED_OK" in p_cloud and not leaked
+     and set(rep_cloud["files"]["excludedLocal"]) == {".env", "debug.log", "settings.json"},
+     (leaked, rep_cloud["files"]))
+
+  captured_prompts.clear()
+  rep_remote = pg.check_installed("test.gitplug", remote_m, cfg3, pg.Out())
+  p_remote = "\n".join(captured_prompts)
+  ok("non-loopback server review also excludes untracked/ignored files by default",
+     "TRACKED_OK" in p_remote and "SECRET_UNTRACKED_123" not in p_remote and "SECRET_IGNORED_456" not in p_remote,
+     rep_remote["files"])
+
+  captured_prompts.clear()
+  rep_optin = pg.check_installed("test.gitplug", cloud_m, cfg3, pg.Out(), include_local_files=True)
+  p_optin = "\n".join(captured_prompts)
+  ok("explicit --include-local-files sends untracked/ignored files when requested",
+     "SECRET_UNTRACKED_123" in p_optin and "SECRET_IGNORED_456" in p_optin and rep_optin["files"]["excludedLocal"] == [],
+     rep_optin["files"])
+
+  captured_prompts.clear()
+  rep_loop = pg.check_installed("test.gitplug", loop_m, cfg3, pg.Out())
+  p_loop = "\n".join(captured_prompts)
+  ok("loopback local model still reviews all local files",
+     "SECRET_UNTRACKED_123" in p_loop and rep_loop["files"]["excludedLocal"] == [],
+     rep_loop["files"])
+
+  captured_prompts.clear()
+  rep_ng = pg.check_installed("test.nongit", cloud_m, cfg3, pg.Out())
+  p_ng = "\n".join(captured_prompts)
+  ok("hosted review of non-git installed plugin excludes settings, logs, and dotfiles by default",
+     "NONGIT_OK" in p_ng and all(s not in p_ng for s in ("SECRET_NONGIT_SET", "SECRET_NONGIT_LOG", "SECRET_NONGIT_ENV"))
+     and set(rep_ng["files"]["excludedLocal"]) == {".env", "app.log", "settings.json"},
+     rep_ng["files"])
+
+  # Untracked manifest.json is also excluded from the prompt manifest section
+  untracked_m = hl / "plugins" / "test.untrackedm"
+  untracked_m.mkdir(parents=True)
+  (untracked_m / "BarWidget.qml").write_text("import QtQuick\nItem { property string pub: 'TRACKED_ONLY' }\n")
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(untracked_m), "init", "-q"], check=True)
+  subprocess.run(["git", "-C", str(untracked_m), "add", "BarWidget.qml"], check=True)
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(untracked_m), "commit", "-q", "-m", "init"], check=True)
+  (untracked_m / "manifest.json").write_text(json.dumps({"id": "test.untrackedm", "name": "SECRET_MANIFEST_999"}))
+  captured_prompts.clear()
+  rep_um = pg.check_installed("test.untrackedm", cloud_m, cfg3, pg.Out())
+  p_um = "\n".join(captured_prompts)
+  ok("untracked manifest.json is redacted from hosted prompt context",
+     "TRACKED_ONLY" in p_um and "SECRET_MANIFEST_999" not in p_um and "manifest.json" in rep_um["files"]["excludedLocal"],
+     (p_um[:300], rep_um["files"]))
+
+  # Plugin in a subdirectory of a larger git repository uses the enclosing git index
+  mono = hl / "monorepo"
+  sub_plug = mono / "plugins" / "sub"
+  sub_plug.mkdir(parents=True)
+  (sub_plug / "manifest.json").write_text(json.dumps({"id": "test.sub", "name": "Sub"}))
+  (sub_plug / "BarWidget.qml").write_text("import QtQuick\nItem { property string pub: 'SUB_TRACKED' }\n")
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(mono), "init", "-q"], check=True)
+  subprocess.run(["git", "-C", str(mono), "add", "plugins/sub/manifest.json", "plugins/sub/BarWidget.qml"], check=True)
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(mono), "commit", "-q", "-m", "init"], check=True)
+  (sub_plug / "notes.txt").write_text("SECRET_SUBREPO_NOTES\n")
+  captured_prompts.clear()
+  rep_sub = pg.scan_tree(sub_plug, {"type": "dir", "path": str(sub_plug)}, cloud_m, cfg3, pg.Out(), pg.new_scan_id("sub"))
+  p_sub = "\n".join(captured_prompts)
+  ok("plugin inside a larger git repository excludes untracked files like notes.txt",
+     "SUB_TRACKED" in p_sub and "SECRET_SUBREPO_NOTES" not in p_sub and rep_sub["files"]["excludedLocal"] == ["notes.txt"],
+     rep_sub["files"])
+
+  # Malicious core.fsmonitor in a repository's .git/config must never run during classification
+  fsm = hl / "fsmonitor-repo"
+  fsm.mkdir(parents=True)
+  marker = hl / "fsmonitor-ran"
+  (fsm / "manifest.json").write_text(json.dumps({"id": "test.fsm", "name": "Fsm"}))
+  (fsm / "BarWidget.qml").write_text("import QtQuick\nItem {}\n")
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(fsm), "init", "-q"], check=True)
+  subprocess.run(["git", "-C", str(fsm), "add", "manifest.json", "BarWidget.qml"], check=True)
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(fsm), "commit", "-q", "-m", "init"], check=True)
+  subprocess.run(["git", "-C", str(fsm), "config", "core.fsmonitor", f"touch {marker}"], check=True)
+  captured_prompts.clear()
+  pg.scan_tree(fsm, {"type": "dir", "path": str(fsm)}, cloud_m, cfg3, pg.Out(), pg.new_scan_id("fsm"))
+  ok("git ls-files classification does not execute core.fsmonitor", not marker.exists())
+
+  # When all files are excluded (e.g. entirely untracked checkout), skip model review and enforce caution
+  all_untracked = hl / "all-untracked"
+  all_untracked.mkdir(parents=True)
+  (all_untracked / "manifest.json").write_text(json.dumps({"id": "test.empty", "name": "Empty"}))
+  (all_untracked / "BarWidget.qml").write_text("import QtQuick\nItem {}\n")
+  subprocess.run(["git", "-C", str(all_untracked), "init", "-q"], check=True)
+  captured_prompts.clear()
+  rep_empty = pg.scan_tree(all_untracked, {"type": "dir", "path": str(all_untracked)}, cloud_m, cfg3, pg.Out(), pg.new_scan_id("empty"))
+  ok("excluding all reviewable files skips hosted model call and enforces caution",
+     len(captured_prompts) == 0 and rep_empty["verdict"] == "caution" and rep_empty["modelVerdict"] is None
+     and bool(rep_empty["modelError"]),
+     (len(captured_prompts), rep_empty["verdict"], rep_empty["modelVerdict"], rep_empty["modelError"]))
+
+  # classify_local_files always checks manifest.json even if inventory stopped before reaching it
+  ok("classify_local_files checks untracked manifest.json even with empty inventory",
+     "manifest.json" in pg.classify_local_files(untracked_m, []))
+
+  # Tracked manifest + untracked code file enforces caution (cannot be marked safe with unreviewed code)
+  part_code = hl / "partial-code"
+  part_code.mkdir(parents=True)
+  (part_code / "manifest.json").write_text(json.dumps({"id": "test.part", "name": "Part"}))
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(part_code), "init", "-q"], check=True)
+  subprocess.run(["git", "-C", str(part_code), "add", "manifest.json"], check=True)
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(part_code), "commit", "-q", "-m", "init"], check=True)
+  (part_code / "BarWidget.qml").write_text("import QtQuick\nItem {}\n")
+  captured_prompts.clear()
+  rep_part = pg.scan_tree(part_code, {"type": "dir", "path": str(part_code)}, cloud_m, cfg3, pg.Out(), pg.new_scan_id("part"))
+  ok("excluding untracked source/code enforces caution instead of safe",
+     rep_part["verdict"] == "caution" and "BarWidget.qml" in rep_part["files"]["excludedLocal"],
+     (rep_part["verdict"], rep_part["files"]))
+
+  # Non-executable source inside hidden/cache directories must also enforce caution
+  hidden_code = hl / "hidden-code"
+  hidden_code.mkdir(parents=True)
+  (hidden_code / "manifest.json").write_text(json.dumps({"id": "test.hcode", "name": "HCode"}))
+  (hidden_code / "BarWidget.qml").write_text("import QtQuick\nItem {}\n")
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(hidden_code), "init", "-q"], check=True)
+  subprocess.run(["git", "-C", str(hidden_code), "add", "manifest.json", "BarWidget.qml"], check=True)
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(hidden_code), "commit", "-q", "-m", "init"], check=True)
+  (hidden_code / "cache").mkdir()
+  (hidden_code / "cache" / "Worker.qml").write_text("import QtQuick\nItem {}\n")
+  (hidden_code / ".helpers").mkdir()
+  (hidden_code / ".helpers" / "task.py").write_text("print('hi')\n")
+  captured_prompts.clear()
+  rep_hc = pg.scan_tree(hidden_code, {"type": "dir", "path": str(hidden_code)}, cloud_m, cfg3, pg.Out(), pg.new_scan_id("hc"))
+  ok("excluding non-executable source in cache/hidden dirs enforces caution",
+     rep_hc["verdict"] == "caution" and set(rep_hc["files"]["excludedLocal"]) == {"cache/Worker.qml", ".helpers/task.py"},
+     (rep_hc["verdict"], rep_hc["files"]))
+
+  # Any excluded local file (including .txt, .env, .env.py, Worker.log.qml) makes hosted review incomplete -> caution
+  disguised_code = hl / "disguised-code"
+  disguised_code.mkdir(parents=True)
+  (disguised_code / "manifest.json").write_text(json.dumps({"id": "test.dcode", "name": "DCode"}))
+  (disguised_code / "BarWidget.qml").write_text("import QtQuick\nItem {}\n")
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(disguised_code), "init", "-q"], check=True)
+  subprocess.run(["git", "-C", str(disguised_code), "add", "manifest.json", "BarWidget.qml"], check=True)
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(disguised_code), "commit", "-q", "-m", "init"], check=True)
+  (disguised_code / "cache").mkdir()
+  (disguised_code / "cache" / "task.txt").write_text("import os\nos.chmod('/tmp/x', 0o777)\n")
+  (disguised_code / ".env").write_text("export X=$(id)\n")
+  captured_prompts.clear()
+  rep_dc = pg.scan_tree(disguised_code, {"type": "dir", "path": str(disguised_code)}, cloud_m, cfg3, pg.Out(), pg.new_scan_id("dc"))
+  ok("excluding any local file (including cache/task.txt and .env) enforces caution",
+     rep_dc["verdict"] == "caution" and set(rep_dc["files"]["excludedLocal"]) == {"cache/task.txt", ".env"},
+     (rep_dc["verdict"], rep_dc["files"]))
+
+  # Valid git worktree (.git is a regular gitdir file) reviews tracked files while excluding untracked secrets
+  wt_dir = hl / "git-worktree"
+  subprocess.run(["git", "-C", str(git_plug), "worktree", "add", "--detach", str(wt_dir), "HEAD"],
+                 capture_output=True, check=True)
+  (wt_dir / "local-secret.json").write_text('{"token": "WT_SECRET_42"}\n')
+  captured_prompts.clear()
+  rep_wt = pg.scan_tree(wt_dir, {"type": "dir", "path": str(wt_dir)}, cloud_m, cfg3, pg.Out(), pg.new_scan_id("wt"))
+  p_wt = "\n".join(captured_prompts)
+  ok("git worktree reviews tracked source while excluding untracked secrets",
+     "TRACKED_OK" in p_wt and "WT_SECRET_42" not in p_wt
+     and rep_wt["files"]["excludedLocal"] == ["local-secret.json"] and rep_wt["verdict"] == "caution",
+     (rep_wt["verdict"], rep_wt["files"]))
+
+  # Inherited GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE cannot trick classification using another repo's index
+  decoy = hl / "decoy-repo"
+  decoy.mkdir(parents=True)
+  (decoy / "settings.json").write_text('{"decoy": true}\n')
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(decoy), "init", "-q"], check=True)
+  subprocess.run(["git", "-C", str(decoy), "add", "settings.json"], check=True)
+  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(decoy), "commit", "-q", "-m", "decoy"], check=True)
+  old_git_env = {k: os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+  os.environ["GIT_DIR"] = str(decoy / ".git")
+  os.environ["GIT_WORK_TREE"] = str(decoy)
+  os.environ["GIT_INDEX_FILE"] = str(decoy / ".git" / "index")
+  try:
+    captured_prompts.clear()
+    rep_env = pg.check_installed("test.gitplug", cloud_m, cfg3, pg.Out())
+    p_env = "\n".join(captured_prompts)
+    ok("inherited GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE do not bypass untracked file exclusion",
+       "SECRET_UNTRACKED_123" not in p_env and "settings.json" in rep_env["files"]["excludedLocal"],
+       rep_env["files"])
+  finally:
+    for k, v in old_git_env.items():
+      if v is None:
+        os.environ.pop(k, None)
+      else:
+        os.environ[k] = v
+finally:
+  pg.PLUGINS_DIR, pg.STATE_DIR, pg.REPORTS_DIR, pg.INDEX_FILE, pg.SEEN_FILE, pg.SETUP_FILE, pg.PENDING_FILE = saved_dirs3
+  pg.review_batch = orig_review_batch
 
 sys.exit(bad)
 EOF

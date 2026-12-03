@@ -409,7 +409,7 @@ Panel {
       var data = root.parseReply(text)
       if (data) {
         root.models = Array.isArray(data.models) ? data.models.slice(0, root.maxListed) : []
-        root.currentModel = String(data.current || "").slice(0, 300)
+        root.currentModel = String(data.current || "").slice(0, 512)
       }
     }
   }
@@ -1055,6 +1055,16 @@ Panel {
               visible: count > 0
               text: strings.tn("report.notReviewed", count).arg(Commons.I18n.formatNumber(count))
                 + (count > 0 ? ": " + reportView.r.files.notReviewed.slice(0, 6).join(", ") + (count > 6 ? " …" : "") : "")
+              color: root.dim
+              font.pixelSize: Style.font.caption
+            }
+
+            Label {
+              width: parent.width
+              readonly property int count: reportView.r.files && reportView.r.files.excludedLocal ? reportView.r.files.excludedLocal.length : 0
+              visible: count > 0
+              text: strings.tn("report.excludedLocal", count).arg(Commons.I18n.formatNumber(count))
+                + (count > 0 ? ": " + reportView.r.files.excludedLocal.slice(0, 6).join(", ") + (count > 6 ? " …" : "") : "")
               color: root.dim
               font.pixelSize: Style.font.caption
             }

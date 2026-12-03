@@ -166,7 +166,7 @@ Scans of a mid-size plugin take seconds with a frontier model and a few minutes 
 
 ```bash
 plugin-guard models                     # list review models (* marks the current one)
-plugin-guard set-model local:qwen3.8-27b
+plugin-guard set-model local:http://127.0.0.1:8080/qwen3.8-27b
 plugin-guard endpoints discover --ask   # find local model servers here and on your Tailscale devices
 plugin-guard scan https://github.com/owner/plugin      # scan only
 plugin-guard add https://github.com/owner/plugin       # scan, ask, install
@@ -184,7 +184,7 @@ plugin-guard report <scan-id|plugin-id> # show a saved report
 
 Plugins verified in the Omarchy Plugin Marketplace are skipped unless `plugin-guard scan-all on` is set. Add `--scan-all` or `--skip-verified` to any scan to override that setting for one run. `--scan-all` also scans your own plugins when `own on` is set.
 
-Add `--model <id>` to any scan to override the current model, `--no-model` for static checks only, `-v` to include minor findings, and `--json` for machine-readable output.
+Add `--model <id>` to any scan to override the current model, `--no-model` for static checks only, `--include-local-files` to include untracked/ignored local files when checking an installed plugin or folder with a hosted model (excluded by default), `-v` to include minor findings, and `--json` for machine-readable output.
 
 Use `plugin-guard add` in place of `omarchy plugin add`, and `plugin-guard update` in place of `omarchy plugin update`.
 
@@ -227,7 +227,7 @@ Settings live in `~/.config/plugin-guard/config.json`:
 
 ```json
 {
-  "model": "local:qwen3.8-27b",
+  "model": "local:http://127.0.0.1:8080/qwen3.8-27b",
   "localEndpoints": ["http://127.0.0.1:8080"],
   "maxInputTokens": { "local": 100000, "claude": 150000, "codex": 150000, "grok": 150000 },
   "timeoutSeconds": 1800,

@@ -38,6 +38,10 @@
     "one": "%1 file could not be reviewed",
     "other": "%1 files could not be reviewed"
   },
+  "report.excludedLocal": {
+    "one": "%1 local/untracked file withheld from hosted review",
+    "other": "%1 local/untracked files withheld from hosted review"
+  },
   "report.install": "Install",
   "report.installEnable": "Install and enable",
   "report.installAnyway": "Install anyway",

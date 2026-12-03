@@ -133,10 +133,11 @@ serve(b"x" * (pg.MODELS_REPLY_LIMIT + 10))
 check("oversized model list refused", pg.server_models(BASE) is None)
 check("closed port is not a server", pg.server_models("http://127.0.0.1:9", 2) is None)
 
-# One server that does not answer does not hide another's models.
+# One server that does not answer does not hide another's models, and model IDs
+# bind the server identity.
 serve({"data": [{"id": "qwen"}]})
 listed = pg.local_models({"localEndpoints": ["http://127.0.0.1:9", BASE]})
-check("local models skip a dead server", [m["id"] for m in listed] == ["local:qwen"], listed)
+check("local models skip a dead server and bind endpoint", [m["id"] for m in listed] == [f"local:{BASE}/qwen"], listed)
 
 
 # --- Discovery --------------------------------------------------------------
