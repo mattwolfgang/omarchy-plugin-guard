@@ -73,7 +73,7 @@ A skip is checked again after six hours, when you turn **Skip my own plugins** o
 Omarchy has no supported way to put a check in front of `omarchy plugin add` and `omarchy plugin update`, so Plugin Guard covers them in two ways:
 
 - **Typed commands are checked before installing.** With your consent, `install.sh` adds one line to `~/.bashrc` that sources `shell/omarchy-plugin-guard.bash`. In a terminal, `omarchy plugin add|install <url>` and `omarchy plugin update [id]` then run through `plugin-guard`, which scans first. It asks before installing a plugin, and before applying an update rated caution or dangerous. An update rated safe is applied without asking, with a one-line note pointing to its report; set `"confirmSafeUpdates": true` to be asked about those too. Updating every plugin at once (no id) first warns that each update found gets its own model review, which can use a lot of tokens on a frontier model, and asks whether to continue. `--yes` still refuses a plugin or update rated dangerous; add `--force` to override. Every other `omarchy` command runs unchanged. Bypass it for one command with `PLUGIN_GUARD_BYPASS=1 omarchy plugin add …`.
-- **Everything else is checked right after (opt-in).** The Plugin Manager, its background auto-updates, and scripts call `omarchy` directly, so they skip the terminal function. Turn on **Auto-scan** in the widget's settings to have the widget run `plugin-guard sweep` whenever the shell reloads its plugins (which any install or update causes) and every ten minutes. The sweep finds plugins that are new or changed since Plugin Guard last saw them and runs the static checks, which take about a second. A plugin they rate dangerous is disabled at once. The model review follows (if a local model is running or you explicitly selected a cloud CLI), disables the plugin if it rates it dangerous, and you get a notification with the result. The first sweep only records what is already installed. Scan those plugins from the widget.
+- **Everything else is checked right after (opt-in).** The Plugin Manager, its background auto-updates, and scripts call `omarchy` directly, so they skip the terminal function. Turn on **Auto-scan** in the widget's settings to have the widget run `plugin-guard sweep` whenever the shell reloads its plugins (which any install or update causes) and every ten minutes. The sweep finds plugins that are new or changed since Plugin Guard last saw them and runs the static checks, which take about a second. A plugin they rate dangerous is disabled at once. The model review follows (if you explicitly selected a review model), disables the plugin if it rates it dangerous, and you get a notification with the result. The first sweep only records what is already installed. Scan those plugins from the widget.
 
 A pre-install hook in Omarchy itself would cover every path before anything is installed. `docs/upstream-hook.md` describes the change.
 
@@ -81,14 +81,14 @@ A pre-install hook in Omarchy itself would cover every path before anything is i
 
 `plugin-guard models` lists what is available:
 
-- **Local models** from any OpenAI-compatible server in `localEndpoints` (default: llama-server at `http://127.0.0.1:8080`). Every model the server lists can be picked. The router loads it on first use. The server can be on another computer, such as a desktop with a GPU that your laptop uses. See [Local model servers](#local-model-servers).
-- **Frontier models** through the `claude`, `codex`, and `grok` CLIs, using the subscriptions you are already signed in to. See [How the agent CLIs are isolated](#how-the-agent-clis-are-isolated). Because a frontier review sends plugin source code to that provider, Plugin Guard never selects a cloud CLI automatically: pick one in the widget's model picker, run `plugin-guard set-model claude` (or `codex` or `grok`), or pass `--model <cli>` to opt in.
+- **Local / OpenAI-compatible model servers** from any endpoint in `localEndpoints` (default: `http://127.0.0.1:8080`). Every model the server lists can be picked by its server-bound ID (`local:<endpoint>/<model>`). The server can be on this computer or on another computer, such as a desktop with a GPU that your laptop uses. See [Local model servers](#local-model-servers). Because even a loopback HTTP service (such as Ollama or a local proxy) can forward inference to a cloud model, Plugin Guard never auto-selects any model server: pick a server-bound model explicitly in the widget's picker, with `plugin-guard set-model <id>`, or with `--model <id>`.
+- **Frontier models** through the `claude`, `codex`, and `grok` CLIs, using the subscriptions you are already signed in to. See [How the agent CLIs are isolated](#how-the-agent-clis-are-isolated). Because a frontier review sends plugin source code to that provider, Plugin Guard never selects a cloud CLI automatically either: pick one explicitly to opt in.
 
   Append a model name to pick a specific model, such as `claude:opus`. Each CLI takes the names its own `--model` flag accepts.
 
 ### Local model servers
 
-`install.sh` looks for model servers for you and asks before adding each one it finds. `plugin-guard endpoints discover --ask` does the same at any time. It checks the ports llama-server (8080), Ollama (11434), LM Studio (1234), and vLLM (8000) use by default:
+In a terminal, `install.sh` asks whether you want to search for model servers first, and then asks before adding each one it finds. `plugin-guard endpoints discover --ask` does the same at any time. It checks the ports llama-server (8080), Ollama (11434), LM Studio (1234), and vLLM (8000) use by default:
 
 - on this computer, and
 - when Tailscale is running, on your other devices that are online and signed in to your own Tailscale account. Devices shared with you by someone else are not checked.
@@ -102,7 +102,7 @@ plugin-guard endpoints remove http://my-desktop:8080
 plugin-guard endpoints discover [--ask|--add]
 ```
 
-The server has to accept connections from the network: llama-server, for example, listens only on `127.0.0.1` unless started with `--host`. A request to a server elsewhere carries the code being reviewed, unencrypted over `http://`, so use Tailscale or a network you trust. Plugin Guard sends no API key, so a server that requires one refuses it. If two servers offer a model with the same name, the one listed first is used. A server that is switched off or out of reach is skipped, and its models return once it answers.
+The server has to accept connections from the network: llama-server, for example, listens only on `127.0.0.1` unless started with `--host`. A request to a server elsewhere carries the code being reviewed, unencrypted over `http://`, so use Tailscale or a network you trust. Plugin Guard sends no API key, so a server that requires one refuses it. Each model selection is bound to its exact server URL (`local:<endpoint>/<model>`), so Plugin Guard fails closed instead of routing a selection to a different server. A server that is switched off or out of reach is skipped in `models`, and its models return once it answers.
 
 ### How the agent CLIs are isolated
 
@@ -140,7 +140,7 @@ Two tests cover this:
 
   **Exception:** Grok has no per-run switch for its own lifecycle hooks in `~/.grok/hooks`. Hooks you put there may run when a review session starts and stops, as they do for any Grok session. They are commands you configured, not ones the model can call. With no tools, there are no tool events for them to act on. If you don't want them to run during reviews, use another review model, or move them out of `~/.grok/hooks`.
 
-Large plugins are split into parts that fit the model's context and reviewed part by part. A frontier review sends the plugin's code to that provider. A local review keeps it on your machine.
+Large plugins are split into parts that fit the model's context and reviewed part by part. A frontier review sends the plugin's code to that provider; an OpenAI-compatible server (even on loopback) may run on-device or forward inference to a remote provider depending on how that server is configured, so Plugin Guard requires explicit model selection for every backend. When scanning an installed plugin or local folder, only immutable committed `HEAD` bytes are sent by default (uncommitted edits, newly staged files, untracked/ignored files, and non-Git folders are withheld until you pass `--include-local-files`).
 
 ## The bar widget
 
@@ -157,7 +157,7 @@ Click it to open the panel:
 - **Scan verified plugins too.** Off by default, so plugins verified in the Omarchy Plugin Marketplace are skipped. Turn it on to scan them as well, in the background check and before installs too.
 - **Skip my own plugins.** Off by default. Turn it on to skip [your own plugins](#your-own-plugins).
 - **Check a plugin before installing.** Paste a git URL and press Scan. The report shows the verdict, a plain-language summary, whether the code matches its stated purpose, the findings with file and line, the network destinations, and the files that could not be reviewed. From the report, Install or Install and enable. A dangerous plugin needs a second click.
-- **Plugin Guard updates.** When a newer Plugin Guard is on GitHub, the panel shows its version and the commits it adds, with an **Update Plugin Guard** button. It checks when the panel opens, at most every six hours.
+- **Plugin Guard updates.** Click **Check for updates** in the panel (or run `plugin-guard self-update --check`) to check GitHub on demand. When a newer Plugin Guard is available, the panel shows its version and commits with an **Update Plugin Guard** button. Opening the panel never contacts GitHub on its own.
 - **Installed plugins.** Each plugin shows its latest result. Scan checks it in place. Update scans the incoming upstream update and offers Apply update.
 
 Scans of a mid-size plugin take seconds with a frontier model and a few minutes with a local 27B model. You get a notification when one finishes while the panel is closed. Middle-click the icon to refresh the status.
@@ -184,7 +184,7 @@ plugin-guard report <scan-id|plugin-id> # show a saved report
 
 Plugins verified in the Omarchy Plugin Marketplace are skipped unless `plugin-guard scan-all on` is set. Add `--scan-all` or `--skip-verified` to any scan to override that setting for one run. `--scan-all` also scans your own plugins when `own on` is set.
 
-Add `--model <id>` to any scan to override the current model, `--no-model` for static checks only, `--include-local-files` to include untracked/ignored local files when checking an installed plugin or folder with a hosted model (excluded by default), `-v` to include minor findings, and `--json` for machine-readable output.
+Add `--model <id>` to any scan to override the current model, `--no-model` for static checks only, `--include-local-files` to include uncommitted, staged, untracked, gitignored, or non-Git local files when checking an installed plugin or folder with a review model (withheld by default so only immutable committed `HEAD` bytes are sent), `-v` to include minor findings, and `--json` for machine-readable output.
 
 Use `plugin-guard add` in place of `omarchy plugin add`, and `plugin-guard update` in place of `omarchy plugin update`.
 
@@ -211,7 +211,7 @@ It links the `plugin-guard` command into `~/.local/bin`. It also offers two chan
 - **A line in `~/.bashrc`** that routes typed `omarchy plugin add|update` commands through Plugin Guard. Remove the line to undo it.
 - **On Omarchy versions with plugin pre-install hooks**, Plugin Guard registered as those hooks. Delete `~/.config/omarchy/hooks/plugin-pre-*.d/plugin-guard` to undo it.
 
-In a terminal it also looks for local model servers on this computer and your other Tailscale devices (see [Local model servers](#local-model-servers)) and asks before adding each one. `--find-models` adds every one found without asking, and `--no-find-models` skips the search.
+In a terminal it also asks whether to look for local model servers on this computer and your other Tailscale devices (see [Local model servers](#local-model-servers)), and asks before adding each one it finds. `--find-models` searches and adds every one found without asking, and `--no-find-models` skips the search.
 
 Without a terminal it makes neither change and does not search. Pass `--bashrc` or `--hooks` to make one without being asked, or `--no-bashrc` or `--no-hooks` to skip the question.
 
@@ -266,7 +266,7 @@ These defenses reduce the risk without removing it. Wording the static rule does
 
 Plugin Guard runs inside your shell session, so nothing it reads may hang it or fill its memory. Everything it reads is limited while it is read, not afterwards:
 
-- **Commands** (`git`, `omarchy`, `gh`, `tailscale`, and the model CLIs) have an absolute deadline, and their output is capped as it arrives. Each runs in a process group of its own, which is killed on a timeout or overflow, and once the command exits, so nothing it started is left running.
+- **Commands** (`git`, `gh`, `tailscale`, and the model CLIs) have an absolute deadline, and their output is capped as it arrives. Each runs in a process group of its own under a hard-kill backstop, which is killed on a timeout, overflow, or unload, and once the command exits, so nothing it started is left running. Short shell calls (`omarchy`, `notify-send`) are likewise bounded by deadlines and output caps.
 - **Looking for model servers** connects to each port with a 1.5-second limit, by IP address, so no name lookup is involved. It asks for the model list only where a port is open, and checks at most 32 devices. The configured servers are asked for their models at the same time, so one that is out of reach costs its timeout once.
 - **Network requests** (the local model servers, the marketplace catalog, and GitHub's API when you skip your own plugins) have a deadline for the whole request, name lookup and connecting included, and a byte cap on the reply, including on error responses. Each request runs in a short-lived child process that is killed at the deadline, so none outlives the call that made it.
 - **Saved files** (settings, reports, and state) are size-capped, and anything that is not a regular file is refused without blocking on it. Reports keep at most 300 static findings, the most severe first. The verdict still counts every one.

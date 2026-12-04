@@ -39,8 +39,8 @@
     "other": "%1 files could not be reviewed"
   },
   "report.excludedLocal": {
-    "one": "%1 local/untracked file withheld from hosted review",
-    "other": "%1 local/untracked files withheld from hosted review"
+    "one": "%1 local/uncommitted file withheld from model review",
+    "other": "%1 local/uncommitted files withheld from model review"
   },
   "report.install": "Install",
   "report.installEnable": "Install and enable",
@@ -68,7 +68,11 @@
   "setup.body": "Run setup once to add the plugin-guard command and to check plugins typed into omarchy plugin add or update before they install. It asks before changing your configuration.",
   "setup.run": "Run setup",
   "setup.dismiss": "Dismiss",
+  "state.unreadable": "Could not read Plugin Guard job state",
   "self.heading": "Plugin Guard update",
+  "self.check": "Check for updates",
+  "self.checking": "Checking…",
+  "self.upToDate": "Plugin Guard is up to date",
   "self.available": "Version %1 is available (you have %2).",
   "self.update": "Update Plugin Guard",
   "self.updated": "Updated Plugin Guard to %1"

@@ -13,6 +13,7 @@ import Quickshell.Io
 Process {
   id: proc
 
+  property var argv: []
   property int deadline: 30000
   property int limit: 8 * 1024 * 1024
   property bool timedOut: false
@@ -22,6 +23,14 @@ Process {
   property bool overflow: false
   property int exitCode: -1
   property string output: ""
+
+  // Bound stdout BEFORE it enters Quickshell's StdioCollector and enforce an
+  // independent `timeout --signal=KILL` child so abrupt SIGKILL on unload
+  // cannot orphan the target command.
+  command: argv && argv.length > 0
+    ? ["bash", "-c", "set -o pipefail; timeout --signal=KILL \"$1\" \"${@:3}\" | head -c \"$2\"",
+       "bash", String(Math.max(2, Math.ceil(proc.deadline / 1000) + 2)), String(proc.limit + 1)].concat(argv)
+    : []
 
   signal finished(bool ok, string text)
 

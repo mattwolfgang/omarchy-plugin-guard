@@ -96,14 +96,16 @@ Panel {
     : attention.length > 0 ? strings.tn("tooltip.attention", attention.length).arg(Commons.I18n.formatNumber(attention.length))
     : strings.t("tooltip.idle")
 
+  property int uiStateErrors: 0
+
   function open() {
+    root.uiStateErrors = 0
     root.controller.show()
     refreshStatus()
     refreshModels()
-    checkSelfUpdate()
   }
 
-  // Fetches from GitHub at most every six hours; the result is cached.
+  // Only contacts GitHub when the user clicks "Check for updates".
   function checkSelfUpdate() {
     if (!selfCheckProc.running) selfCheckProc.start()
   }
@@ -145,10 +147,16 @@ Panel {
 
   // ---- Commands.
   function unitCommand(unit, name, kind, target, args) {
-    return ["systemd-run", "--user", "--collect", "--quiet", "--expand-environment=no", "--unit=" + unit,
-            "-E", "PATH=" + (Quickshell.env("PATH") || ""),
-            "--", "python3", "-I", guardScript,
-            "--job-name", name, "--job-kind", kind, "--job-target", target, "--job-unit", unit].concat(args)
+    var envArgs = ["-E", "PATH=" + (Quickshell.env("PATH") || "")]
+    var xdgState = Quickshell.env("XDG_STATE_HOME") || ""
+    var xdgConfig = Quickshell.env("XDG_CONFIG_HOME") || ""
+    if (xdgState !== "") envArgs.push("-E", "XDG_STATE_HOME=" + xdgState)
+    if (xdgConfig !== "") envArgs.push("-E", "XDG_CONFIG_HOME=" + xdgConfig)
+    return ["systemd-run", "--user", "--collect", "--quiet", "--expand-environment=no", "--unit=" + unit]
+      .concat(envArgs)
+      .concat(["--", "python3", "-I", guardScript,
+               "--job-name", name, "--job-kind", kind, "--job-target", target, "--job-unit", unit])
+      .concat(args)
   }
 
   function runJob(kind, target, args) {
@@ -190,12 +198,17 @@ Panel {
     }
   }
 
-  function readState(file) {
-    return parseReply(file.text()) || ({})
-  }
-
-  function syncJob() {
-    var st = readState(jobFile)
+  function applyJobState(entry) {
+    if (!entry || entry.status === "error") {
+      // Preserve last-known jobState on unreadable/corrupt reads instead of
+      // treating read failure as idle; stop spin-polling after repeated errors.
+      root.uiStateErrors += 1
+      if (root.uiStateErrors >= 3 && root.jobError === "")
+        root.jobError = strings.t("state.unreadable")
+      return
+    }
+    root.uiStateErrors = 0
+    var st = entry.status === "ok" && entry.data && typeof entry.data === "object" ? entry.data : ({})
     var first = !jobStateLoaded
     jobStateLoaded = true
     jobState = st
@@ -214,15 +227,27 @@ Panel {
     refreshStatus()
   }
 
-  function syncSweep() {
+  function applySweepState(entry) {
+    if (!entry || entry.status === "error") {
+      return
+    }
     var wasSweeping = sweeping
-    sweepState = readState(sweepFile)
+    sweepState = entry.status === "ok" && entry.data && typeof entry.data === "object" ? entry.data : ({})
     if (wasSweeping && !alive(sweepState)) refreshStatus()
+  }
+
+  function refreshUiState() {
+    root.now = Date.now()
+    uiStateProc.start()
   }
 
   function scanUrl() {
     var url = urlField.text.trim()
     if (!canScan || url === "") return
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s]*@/.test(url)) {
+      jobError = "Repository URLs with embedded credentials are not accepted; use a git credential helper instead."
+      return
+    }
     runJob("scan", url, ["scan", "--", url])
   }
 
@@ -279,7 +304,7 @@ Panel {
 
   function openSavedReport(scanId) {
     if (!scanId || reportProc.running) return
-    reportProc.command = ["python3", "-I", guardScript, "report", "--json", "--", scanId]
+    reportProc.argv = ["python3", "-I", guardScript, "report", "--json", "--", scanId]
     reportProc.start()
   }
 
@@ -294,21 +319,21 @@ Panel {
   function setScanAll(on) {
     if (setScanAllProc.running) return
     scanAll = on
-    setScanAllProc.command = ["python3", "-I", guardScript, "scan-all", on ? "on" : "off", "--json"]
+    setScanAllProc.argv = ["python3", "-I", guardScript, "scan-all", on ? "on" : "off", "--json"]
     setScanAllProc.start()
   }
 
   function setSkipOwn(on) {
     if (setSkipOwnProc.running) return
     skipOwn = on
-    setSkipOwnProc.command = ["python3", "-I", guardScript, "own", on ? "on" : "off", "--json"]
+    setSkipOwnProc.argv = ["python3", "-I", guardScript, "own", on ? "on" : "off", "--json"]
     setSkipOwnProc.start()
   }
 
   function setModel(id) {
     if (!id || id === currentModel) return
     currentModel = id
-    setModelProc.command = ["python3", "-I", guardScript, "set-model", "--json", "--", id]
+    setModelProc.argv = ["python3", "-I", guardScript, "set-model", "--json", "--", id]
     setModelProc.start()
   }
 
@@ -335,36 +360,34 @@ Panel {
     }
   }
 
-  FileView {
-    id: jobFile
-    path: root.stateDir + "/job.json"
-    printErrors: false
-    watchChanges: true
-    onFileChanged: reload()
-    onLoaded: root.syncJob()
-    onLoadFailed: root.jobStateLoaded = true
-  }
-
-  FileView {
-    id: sweepFile
-    path: root.stateDir + "/sweep.json"
-    printErrors: false
-    watchChanges: true
-    onFileChanged: reload()
-    onLoaded: root.syncSweep()
-  }
-
-  // Watches miss a file that is created after the watch starts, so read the
-  // active state file(s) directly while something is running.
-  Timer {
-    interval: 1500
-    repeat: true
-    running: root.busy || root.sweeping
-    onTriggered: {
-      root.now = Date.now()
-      if (root.busy) jobFile.reload()
-      if (root.sweeping) sweepFile.reload()
+  // Read job/sweep state off the shell thread through a bounded helper (no
+  // FileView preloading in Quickshell) and reconcile periodically even while idle.
+  GuardProcess {
+    id: uiStateProc
+    deadline: 10000
+    limit: 2 * 1024 * 1024
+    argv: ["python3", "-I", root.guardScript, "ui-state", "--json"]
+    onFinished: function(ok, text) {
+      if (!ok) {
+        root.uiStateErrors += 1
+        return
+      }
+      var data = root.parseReply(text)
+      if (!data) {
+        root.uiStateErrors += 1
+        return
+      }
+      root.applyJobState(data.job)
+      root.applySweepState(data.sweep)
     }
+  }
+
+  Timer {
+    interval: (root.busy || root.sweeping) ? 1500 : 5000
+    repeat: true
+    running: root.busy || root.sweeping || root.opened || (!root.jobStateLoaded && root.uiStateErrors < 3)
+    triggeredOnStart: true
+    onTriggered: root.refreshUiState()
   }
 
   // Each plugin change recreates this panel, so a sweep on creation checks
@@ -389,11 +412,12 @@ Panel {
     id: statusProc
     // Lists the plugins and reads each one's git state.
     deadline: 60000
-    command: ["python3", "-I", root.guardScript, "status", "--json"]
+    argv: ["python3", "-I", root.guardScript, "status", "--json"]
     onFinished: function(ok, text) {
+      if (!ok) return
       var data = root.parseReply(text)
-      if (data) {
-        root.plugins = Array.isArray(data.plugins) ? data.plugins.slice(0, root.maxListed) : []
+      if (data && data.ok !== false && Array.isArray(data.plugins)) {
+        root.plugins = data.plugins.slice(0, root.maxListed)
         root.setupNeeded = data.setupNeeded === true
         if (!setScanAllProc.running) root.scanAll = data.scanAll === true
         if (!setSkipOwnProc.running) root.skipOwn = data.skipOwn === true
@@ -404,7 +428,7 @@ Panel {
   GuardProcess {
     id: modelsProc
     deadline: 60000
-    command: ["python3", "-I", root.guardScript, "models", "--json"]
+    argv: ["python3", "-I", root.guardScript, "models", "--json"]
     onFinished: function(ok, text) {
       var data = root.parseReply(text)
       if (data) {
@@ -418,10 +442,12 @@ Panel {
     id: selfCheckProc
     // Includes a git fetch, which Plugin Guard stops after two minutes.
     deadline: 180000
-    command: ["python3", "-I", root.guardScript, "self-update", "--check", "--json", "--max-age", "21600"]
+    argv: ["python3", "-I", root.guardScript, "self-update", "--check", "--json"]
     onFinished: function(ok, text) {
       var data = root.parseReply(text)
       root.selfUpdate = data && data.available === true ? data : ({})
+      if (ok && data && data.available === false)
+        root.notice = strings.t("self.upToDate")
     }
   }
 
@@ -655,6 +681,18 @@ Panel {
               }
 
               PanelSeparator { foreground: root.fg }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(6)
+              visible: root.selfUpdate.available !== true
+
+              ActionButton {
+                text: selfCheckProc.running ? strings.t("self.checking") : strings.t("self.check")
+                enabled: !root.busy && !selfCheckProc.running
+                onClicked: root.checkSelfUpdate()
+              }
             }
 
             Column {
@@ -973,7 +1011,7 @@ Panel {
             }
 
             Repeater {
-              model: reportView.shownFindings
+              model: reportView.shownFindings.slice(0, 100)
 
               Column {
                 id: findingRow
