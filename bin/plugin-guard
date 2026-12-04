@@ -75,7 +75,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.0.17"
+VERSION = "1.0.18"
 
 HOME = Path.home()
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "plugin-guard"
@@ -3310,7 +3310,7 @@ def own_summary(own):
 
 
 def scan_tree(root, source, model, config, out, scan_id, commit="", changed="", skip_model=False, on_static=None,
-              include_local_files=False, deadline=None):
+              include_local_files=False, deadline=None, file_hashes_out=None):
   out.progress("inventory", "Reading files")
   manifest, manifest_hashes = read_manifest_checked(root)
   if not config.get("scanAll"):
@@ -3333,6 +3333,10 @@ def scan_tree(root, source, model, config, out, scan_id, commit="", changed="", 
     write_json(REPORTS_DIR / f"{scan_id}.json", report)
     return report
   files, inv_findings = inventory(root)
+  if file_hashes_out is not None:
+    for f in files:
+      if f.get("_blob_sha256"):
+        file_hashes_out[f["path"]] = f["_blob_sha256"]
   out.progress("static", "Running static checks")
   static_findings, destinations = static_scan(files)
   static_findings = inv_findings + static_findings
@@ -3640,7 +3644,7 @@ def read_state_dict(path):
   return data
 
 
-def record_installed(plugin_id, report, identity=None, disable_pending=False):
+def record_installed(plugin_id, report, identity=None, disable_pending=False, disable_evidence=None):
   identity = identity or plugin_identity(plugin_id)
   index = read_state_dict(INDEX_FILE)
   index[plugin_id] = {"scanId": report["scanId"], "verdict": report["verdict"],
@@ -3657,9 +3661,11 @@ def record_installed(plugin_id, report, identity=None, disable_pending=False):
     index[plugin_id]["modelPending"] = True
   if disable_pending:
     index[plugin_id]["disablePending"] = True
+    if disable_evidence:
+      index[plugin_id]["disableEvidence"] = disable_evidence
   write_json(INDEX_FILE, index)
   st, seen = read_json_strict(SEEN_FILE)
-  if st == "ok" and isinstance(seen, dict):
+  if st == "ok" and isinstance(seen, dict) and identity.get("fingerprint") != "unknown":
     seen[plugin_id] = identity
     write_json(SEEN_FILE, seen)
 
@@ -3936,7 +3942,8 @@ def check_installed(plugin_id, model, config, out, skip_model=False, include_loc
                      include_local_files=include_local_files)
   # A static-only check is never conclusive, so it does not replace the
   # plugin's recorded result. A skip (verified, or your own) is.
-  if not skip_model or not_scanned(report):
+  # Only record if the installed tree still matches the exact scanned snapshot.
+  if (not skip_model or not_scanned(report)) and identity_matches(identity, plugin_identity(plugin_id)):
     record_installed(plugin_id, report, identity)
   return report
 
@@ -4124,17 +4131,79 @@ def sweep(config, out):
     out.progress("review", f"No review model: {e}")
 
   index = read_state_dict(INDEX_FILE)
-  # Retry disabling any dangerous plugin whose previous disable attempt failed.
+  # Retry disabling any dangerous plugin whose previous disable attempt failed,
+  # ONLY if the installed plugin still matches the exact reviewed commit and
+  # content fingerprint (or exact reviewed evidence file hashes when the tree
+  # exceeded the full fingerprint limit). Preserve disablePending on transient
+  # "unknown" read failures; clear it only when already disabled, disable
+  # succeeds, or we positively verify the plugin moved to a different snapshot.
   reconcile_disabled = []
+  deferred_pending = set()
   for p in plugins:
     pid = p["id"]
     ent = index.get(pid)
     if isinstance(ent, dict) and ent.get("disablePending"):
-      if not p.get("enabled"):
+      if p.get("enabled") is False:
         ent.pop("disablePending", None)
+        ent.pop("disableEvidence", None)
         write_json(INDEX_FILE, index)
-      elif disable_plugin(pid):
+        continue
+      target = PLUGINS_DIR / pid
+      if ent.get("fingerprint") and ent.get("fingerprint") != "unknown":
+        cur_id = current[pid]
+        if cur_id.get("fingerprint") == "unknown":
+          deferred_pending.add(pid)
+          reconcile_disabled.append({"id": pid, "verdict": ent.get("verdict", "dangerous"), "disabled": False,
+                                     "disablePending": True, "scanId": ent.get("scanId", "")})
+          continue
+        if not matches(ent, cur_id):
+          ent.pop("disablePending", None)
+          ent.pop("disableEvidence", None)
+          write_json(INDEX_FILE, index)
+          continue
+        re_id = plugin_identity(pid)
+        if re_id.get("fingerprint") == "unknown":
+          deferred_pending.add(pid)
+          reconcile_disabled.append({"id": pid, "verdict": ent.get("verdict", "dangerous"), "disabled": False,
+                                     "disablePending": True, "scanId": ent.get("scanId", "")})
+          continue
+        if not matches(ent, re_id):
+          ent.pop("disablePending", None)
+          ent.pop("disableEvidence", None)
+          write_json(INDEX_FILE, index)
+          continue
+      elif isinstance(ent.get("disableEvidence"), dict) and ent["disableEvidence"]:
+        ev_state = evidence_matches(target, ent.get("commit", ""), ent["disableEvidence"])
+        if ev_state == "unknown":
+          deferred_pending.add(pid)
+          reconcile_disabled.append({"id": pid, "verdict": ent.get("verdict", "dangerous"), "disabled": False,
+                                     "disablePending": True, "scanId": ent.get("scanId", "")})
+          continue
+        if ev_state == "changed":
+          ent.pop("disablePending", None)
+          ent.pop("disableEvidence", None)
+          write_json(INDEX_FILE, index)
+          continue
+      elif ent.get("commit") and (target / ".git").is_dir():
+        cur_head = git(["rev-parse", "HEAD"], cwd=target, check=False)
+        if not cur_head:
+          deferred_pending.add(pid)
+          reconcile_disabled.append({"id": pid, "verdict": ent.get("verdict", "dangerous"), "disabled": False,
+                                     "disablePending": True, "scanId": ent.get("scanId", "")})
+          continue
+        if cur_head != ent["commit"]:
+          ent.pop("disablePending", None)
+          ent.pop("disableEvidence", None)
+          write_json(INDEX_FILE, index)
+          continue
+      else:
         ent.pop("disablePending", None)
+        ent.pop("disableEvidence", None)
+        write_json(INDEX_FILE, index)
+        continue
+      if disable_plugin(pid):
+        ent.pop("disablePending", None)
+        ent.pop("disableEvidence", None)
         write_json(INDEX_FILE, index)
         reconcile_disabled.append({"id": pid, "verdict": ent.get("verdict", "dangerous"), "disabled": True,
                                    "scanId": ent.get("scanId", "")})
@@ -4143,10 +4212,11 @@ def sweep(config, out):
                                    "disablePending": True, "scanId": ent.get("scanId", "")})
 
   changed = [p for p in plugins
-             if (not matches(seen.get(p["id"]), current[p["id"]]) and not matches(index.get(p["id"]), current[p["id"]]))
-             or stale_own(index.get(p["id"]), config)
-             or stale_marketplace(index.get(p["id"]), config)
-             or (model is not None and bool((index.get(p["id"]) or {}).get("modelPending")))]
+             if p["id"] not in deferred_pending
+             and ((not matches(seen.get(p["id"]), current[p["id"]]) and not matches(index.get(p["id"]), current[p["id"]]))
+                  or stale_own(index.get(p["id"]), config)
+                  or stale_marketplace(index.get(p["id"]), config)
+                  or (model is not None and bool((index.get(p["id"]) or {}).get("modelPending"))))]
   # Forget plugins that were removed; mark ones Plugin Guard already scanned.
   seen = {pid: ident for pid, ident in seen.items() if pid in current}
   for p in plugins:
@@ -4156,32 +4226,75 @@ def sweep(config, out):
 
   results = list(reconcile_disabled)
   for p in changed:
-    pid, name, identity = p["id"], p.get("name") or p["id"], current[p["id"]]
-    # Checked by the pre-install hook before it landed: record that result.
+    pid, name = p["id"], p.get("name") or p["id"]
+    identity = plugin_identity(pid)
+    # Checked by the pre-install hook before it landed: record that result only
+    # if the installed commit and content fingerprint still match.
     gated = take_pending(pid, identity)
     if gated:
-      record_installed(pid, gated, identity)
-      results.append({"id": pid, "verdict": gated["verdict"], "disabled": False, "scanId": gated["scanId"], "gated": True})
+      if identity_matches(identity, plugin_identity(pid)):
+        record_installed(pid, gated, identity)
+        results.append({"id": pid, "verdict": gated["verdict"], "disabled": False, "scanId": gated["scanId"], "gated": True})
+      else:
+        results.append({"id": pid, "error": "installed plugin changed while recording gated scan; will re-check"})
       continue
     target = PLUGINS_DIR / pid
     out.progress("static", f"Checking {name}, which was installed or changed outside Plugin Guard")
     disabled = False
     static_dangerous = False
+    snapshot_changed = False
+    scanned_hashes = {}
+
+    def snapshot_still_matches(findings_list):
+      if identity.get("fingerprint") != "unknown":
+        return identity_matches(identity, plugin_identity(pid))
+      ev = evidence_hashes_for(findings_list, scanned_hashes)
+      if ev:
+        return evidence_matches(target, identity.get("commit", ""), ev) == "match"
+      # When an oversized tree has a dangerous finding with no text-file hash
+      # (e.g. binary finding or model verdict without file citations), bind to
+      # the verified Git HEAD commit so dangerous oversized plugins still fail safe.
+      if identity.get("commit") and (target / ".git").is_dir():
+        return git(["rev-parse", "HEAD"], cwd=target, check=False) == identity["commit"]
+      return False
 
     def on_static(floor, static_findings):
-      nonlocal disabled, static_dangerous
+      nonlocal disabled, static_dangerous, snapshot_changed
       if floor == "dangerous":
+        # Bind the immediate disable action to the exact reviewed commit and
+        # content fingerprint (or exact reviewed file hashes when oversized) so
+        # a concurrent upgrade is never disabled by a stale static verdict.
+        if not snapshot_still_matches(static_findings):
+          snapshot_changed = True
+          raise GuardError("installed plugin changed during scan; will re-check")
         static_dangerous = True
-        disabled = bool(p.get("enabled")) and disable_plugin(pid)
+        disabled = (p.get("enabled") is not False) and disable_plugin(pid)
         worst = static_findings[0] if static_findings else {"title": "Static check failed", "file": "", "line": 0}
         notify(f"{name} looks dangerous" + (" and was disabled" if disabled else ""),
                f"{worst['title']} ({worst['file']}:{worst['line']}). Open Plugin Guard for the report.", "critical")
 
     try:
       report = scan_tree(target, {"type": "installed", "pluginId": pid}, model, config, out, new_scan_id(pid),
-                         identity["commit"], skip_model=model is None, on_static=on_static)
+                         identity["commit"], skip_model=model is None, on_static=on_static,
+                         file_hashes_out=scanned_hashes)
     except GuardError as e:
       results.append({"id": pid, "error": str(e)})
+      continue
+    # Re-verify the installed snapshot before applying any verdict, disable, or
+    # index/seen update so a background scan cannot disable or certify a newer
+    # commit/content that landed while the scan was running.
+    if snapshot_changed:
+      results.append({"id": pid, "error": "installed plugin changed during scan; will re-check"})
+      continue
+    if identity.get("fingerprint") != "unknown":
+      if not identity_matches(identity, plugin_identity(pid)):
+        results.append({"id": pid, "error": "installed plugin changed during scan; will re-check"})
+        continue
+    elif report["verdict"] != "dangerous":
+      # Oversized/unfingerprintable non-dangerous tree cannot be certified as a
+      # verified snapshot in installed.json/seen.json.
+      results.append({"id": pid, "verdict": report["verdict"], "disabled": disabled, "scanId": report["scanId"],
+                      "error": "plugin exceeded fingerprint bounds; could not certify snapshot"})
       continue
     if not_scanned(report):
       record_installed(pid, report, identity)
@@ -4189,7 +4302,12 @@ def sweep(config, out):
                       "marketplaceVerified": bool(report.get("marketplaceVerified")),
                       "ownPlugin": bool(report.get("ownPlugin"))})
       continue
-    if report["verdict"] == "dangerous" and bool(p.get("enabled")) and not disabled:
+    ev_hashes = evidence_hashes_for(report.get("findings") or [], scanned_hashes) if identity.get("fingerprint") == "unknown" else None
+    is_enabled = p.get("enabled") is not False
+    if report["verdict"] == "dangerous" and is_enabled and not disabled:
+      if not snapshot_still_matches(report.get("findings") or []):
+        results.append({"id": pid, "error": "installed plugin changed before disable; will re-check"})
+        continue
       disabled = disable_plugin(pid)
       if not static_dangerous:
         notify(f"{name} looks dangerous" + (" and was disabled" if disabled else ""),
@@ -4198,8 +4316,8 @@ def sweep(config, out):
       notify(f"{name} needs a look", clip(report["summary"] or report["modelError"] or "Open Plugin Guard for the report.", 300))
     elif report["verdict"] == "safe":
       notify(f"{name} looks safe", f"Checked by {report['model']['label']}", "low")
-    need_disable_retry = report["verdict"] == "dangerous" and bool(p.get("enabled")) and not disabled
-    record_installed(pid, report, identity, disable_pending=need_disable_retry)
+    need_disable_retry = report["verdict"] == "dangerous" and is_enabled and not disabled
+    record_installed(pid, report, identity, disable_pending=need_disable_retry, disable_evidence=ev_hashes)
     results.append({"id": pid, "verdict": report["verdict"], "disabled": disabled, "scanId": report["scanId"]})
   return {"ok": True, "baseline": False, "checked": results}
 
@@ -4220,6 +4338,108 @@ def third_party_plugins(strict=False):
           if isinstance(p, dict) and valid_plugin_id(p.get("id"))
           and not p.get("firstParty") and p.get("id") != SELF_ID
           and (PLUGINS_DIR / p["id"]).is_dir()][:MAX_PLUGINS]
+
+
+def evidence_hashes_for(findings, scanned_hashes):
+  """Collect up to 32 verified SHA-256 file hashes backing dangerous findings
+  so oversized/unfingerprintable trees still bind disables to exact reviewed bytes."""
+  if not isinstance(scanned_hashes, dict) or not scanned_hashes:
+    return {}
+  out = {}
+  for f in findings or []:
+    if not isinstance(f, dict):
+      continue
+    if f.get("severity") not in ("critical", "high"):
+      continue
+    rel = f.get("file") or ""
+    if rel in scanned_hashes and rel not in out:
+      out[rel] = scanned_hashes[rel]
+      if len(out) >= 32:
+        break
+  return out
+
+
+def evidence_matches(target, expected_commit, expected_hashes):
+  """Verify whether a plugin directory still holds the exact commit (if git) and
+  exact SHA-256 content of every reviewed evidence file. Returns 'match',
+  'changed', or 'unknown'."""
+  if not isinstance(expected_hashes, dict) or not expected_hashes:
+    return "changed"
+  target = Path(target)
+  has_git = (target / ".git").is_dir()
+  if expected_commit:
+    if not has_git:
+      return "changed"
+    cur_commit = git(["rev-parse", "HEAD"], cwd=target, check=False)
+    if not cur_commit:
+      return "unknown"
+    if cur_commit != expected_commit:
+      return "changed"
+  elif has_git:
+    return "changed"
+  try:
+    root_fd = os.open(str(target), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+  except FileNotFoundError:
+    return "changed"
+  except OSError:
+    return "unknown"
+  try:
+    for rel, want_sha in expected_hashes.items():
+      if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in rel.split("/"):
+        return "changed"
+      parts = [part for part in rel.split("/") if part]
+      if not parts:
+        return "changed"
+      cur_fd = root_fd
+      opened = []
+      try:
+        for part in parts[:-1]:
+          nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
+          opened.append(nfd)
+          cur_fd = nfd
+        ffd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=cur_fd)
+        opened.append(ffd)
+        fst = os.fstat(ffd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_FILE_BYTES:
+          return "changed"
+        os.set_blocking(ffd, True)
+        chunks = []
+        read_n = 0
+        while read_n <= MAX_FILE_BYTES:
+          chunk = os.read(ffd, 65536)
+          if not chunk:
+            break
+          chunks.append(chunk)
+          read_n += len(chunk)
+        if read_n > MAX_FILE_BYTES:
+          return "changed"
+        data = b"".join(chunks)
+        got_sha = hashlib.sha256((b"blob %d\0" % len(data)) + data).hexdigest()
+        if got_sha != want_sha:
+          return "changed"
+      except (FileNotFoundError, NotADirectoryError):
+        return "changed"
+      except OSError as exc:
+        if exc.errno == errno.ELOOP:
+          return "changed"
+        return "unknown"
+      finally:
+        for fd in reversed(opened):
+          with contextlib.suppress(OSError):
+            os.close(fd)
+    return "match"
+  finally:
+    with contextlib.suppress(OSError):
+      os.close(root_fd)
+
+
+def identity_matches(a, b):
+  if not isinstance(a, dict) or not isinstance(b, dict):
+    return False
+  fp_a, fp_b = a.get("fingerprint"), b.get("fingerprint")
+  if not fp_a or not fp_b or fp_a == "unknown" or fp_b == "unknown":
+    return False
+  return fp_a == fp_b and a.get("commit", "") == b.get("commit", "")
 
 
 def matches(entry, identity):
